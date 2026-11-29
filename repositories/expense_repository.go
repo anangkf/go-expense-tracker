@@ -1,13 +1,38 @@
 package repositories
 
 import (
+	"database/sql"
+	"fmt"
 	"go-expense-tracker-api/models"
 	"go-expense-tracker-api/utils"
 	"strings"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// EXPENSE SORT ALLOWLIST (query name -> SQL column)
+var expenseSortColumns = map[string]string{
+	"id":             "expenses.id",
+	"name":           "expenses.name",
+	"amount":         "expenses.amount",
+	"category_id":    "expenses.category_id",
+	"bucket_type_id": "expenses.bucket_type_id",
+	"created_at":     "expenses.created_at",
+	"updated_at":     "expenses.updated_at",
+}
+
+// EXPENSE FILTER ALLOWLIST (query name -> SQL expression, cast to text for ILIKE)
+var expenseFilterColumns = map[string]string{
+	"id":             "expenses.id::text",
+	"name":           "expenses.name",
+	"amount":         "expenses.amount::text",
+	"category_id":    "expenses.category_id::text",
+	"bucket_type_id": "expenses.bucket_type_id::text",
+	"created_at":     "expenses.created_at::text",
+	"updated_at":     "expenses.updated_at::text",
+}
 
 type ExpenseRepository struct {
 	db *gorm.DB
@@ -25,16 +50,15 @@ func (r *ExpenseRepository) GetByUserID(userID uint, queryParams utils.QueryPara
 	query = query.Joins("Category")
 
 	// APPLY FILTERS
-	for key, value := range queryParams.Filters {
+	if value := queryParams.Filters["category_name"]; value != "" {
+		query = query.Where(`"Category"."name" ILIKE ?`, "%"+value+"%")
+	}
+	if value := queryParams.Filters["category_type"]; value != "" {
+		query = query.Where(`"Category"."type" = ?`, value)
+	}
+	for column, value := range utils.SafeFilters(queryParams.Filters, expenseFilterColumns) {
 		if value != "" {
-			switch key {
-			case "category_name":
-				query = query.Where(`"Category"."name" ILIKE ?`, "%"+value+"%")
-			case "category_type":
-				query = query.Where(`"Category"."type" = ?`, value)
-			default:
-				query = query.Where("expenses."+key+" ILIKE ?", "%"+value+"%")
-			}
+			query = query.Where(column+" ILIKE ?", "%"+value+"%")
 		}
 	}
 
@@ -50,13 +74,16 @@ func (r *ExpenseRepository) GetByUserID(userID uint, queryParams utils.QueryPara
 	}
 
 	// APPLY SORTING
-	order := strings.ToLower(queryParams.Order)
-	query = query.Order(queryParams.SortBy + " " + order)
+	order := "desc"
+	if strings.ToLower(queryParams.Order) == "asc" {
+		order = "asc"
+	}
+	sortColumn := utils.SafeSort(queryParams.SortBy, expenseSortColumns, "expenses.created_at")
+	query = query.Order(sortColumn + " " + order)
 
 	// APPLY PAGINATION
 	offset := (queryParams.Page - 1) * queryParams.Limit
-	orderBy := "expenses." + queryParams.SortBy + " " + queryParams.Order
-	query = query.Offset(offset).Limit(queryParams.Limit).Order(orderBy)
+	query = query.Offset(offset).Limit(queryParams.Limit)
 
 	if err := query.Preload("Category").Find(&expenses).Error; err != nil {
 		return nil, 0, 0, err
@@ -81,7 +108,8 @@ func (r *ExpenseRepository) GetByID(id uint) (*models.Expense, error) {
 }
 
 func (r *ExpenseRepository) Update(expense *models.Expense) error {
-	return r.db.Save(expense).Error
+	// SAVE WRITES ALL COLUMNS (INCLUDING NULL bucket_type_id); OMIT ASSOCIATIONS SO THE PRELOADED OLD CATEGORY DOES NOT OVERRIDE category_id
+	return r.db.Omit(clause.Associations).Save(expense).Error
 }
 
 func (r *ExpenseRepository) Delete(expense *models.Expense) error {
@@ -103,25 +131,38 @@ func (r *ExpenseRepository) GetTotalIncomeAndExpenses(userID uint, queryParams u
 		expenseEndDate = lastDayOfMonth.Format("2006-01-02")
 	}
 
+	// PARSE DATE RANGE
+	loc := time.Now().Location()
+	startDate, err := time.ParseInLocation("2006-01-02", expenseStartDate, loc)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid expense_start_date: %w", err)
+	}
+	endDate, err := time.ParseInLocation("2006-01-02", expenseEndDate, loc)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid expense_end_date: %w", err)
+	}
+	from := utils.StartOfDay(startDate)
+	to := utils.EndOfDayExclusive(endDate)
+
 	// CALCULATE TOTAL INCOME
-	if err := r.db.Model(&models.Expense{}).
-		Joins("JOIN categories ON categories.id = expenses.category_id").
-		Where("expenses.user_id = ? AND categories.type = ? AND expenses.created_at BETWEEN ? AND ?", userID, "income", expenseStartDate, expenseEndDate).
-		Select("COALESCE(SUM(expenses.amount), 0)").
-		Row().
-		Scan(&totalIncome); err != nil {
+	if err := r.sumByCategoryType(userID, "income", from, to).Scan(&totalIncome); err != nil {
 		return 0, 0, err
 	}
 
 	// CALCULATE TOTAL EXPENSES
-	if err := r.db.Model(&models.Expense{}).
-		Joins("JOIN categories ON categories.id = expenses.category_id").
-		Where("expenses.user_id = ? AND categories.type = ? AND expenses.created_at BETWEEN ? AND ?", userID, "expense", expenseStartDate, expenseEndDate).
-		Select("COALESCE(SUM(expenses.amount), 0)").
-		Row().
-		Scan(&totalExpenses); err != nil {
+	if err := r.sumByCategoryType(userID, "expense", from, to).Scan(&totalExpenses); err != nil {
 		return 0, 0, err
 	}
 
 	return totalIncome, totalExpenses, nil
+}
+
+// SUM AMOUNT BY CATEGORY TYPE WITHIN [from, to), EXCLUDING SOFT-DELETED ROWS
+func (r *ExpenseRepository) sumByCategoryType(userID uint, categoryType string, from, to time.Time) *sql.Row {
+	return r.db.Model(&models.Expense{}).
+		Joins("JOIN categories ON categories.id = expenses.category_id AND categories.deleted_at IS NULL").
+		Where("expenses.user_id = ? AND expenses.deleted_at IS NULL AND categories.type = ? AND expenses.created_at >= ? AND expenses.created_at < ?",
+			userID, categoryType, from, to).
+		Select("COALESCE(SUM(expenses.amount), 0)").
+		Row()
 }

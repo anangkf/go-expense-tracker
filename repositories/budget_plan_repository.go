@@ -10,6 +10,25 @@ import (
 	"gorm.io/gorm"
 )
 
+// BUDGET PLAN SORT ALLOWLIST (query name -> SQL column)
+var budgetPlanSortColumns = map[string]string{
+	"id":          "budget_plans.id",
+	"name":        "budget_plans.name",
+	"description": "budget_plans.description",
+	"is_template": "budget_plans.is_template",
+	"created_at":  "budget_plans.created_at",
+	"updated_at":  "budget_plans.updated_at",
+}
+
+// BUDGET PLAN FILTER ALLOWLIST (query name -> SQL expression, cast to text for ILIKE)
+var budgetPlanFilterColumns = map[string]string{
+	"id":          "budget_plans.id::text",
+	"name":        "budget_plans.name",
+	"description": "budget_plans.description",
+	"created_at":  "budget_plans.created_at::text",
+	"updated_at":  "budget_plans.updated_at::text",
+}
+
 type BudgetPlanRepository struct {
 	db *gorm.DB
 }
@@ -38,9 +57,15 @@ func (r *BudgetPlanRepository) GetBudgetPlansByUserID(userID uint, queryParams u
 	query := r.db.Model(&models.BudgetPlan{}).Where("user_id = ?", userID)
 
 	// APPLY FILTERS
-	for key, value := range queryParams.Filters {
+	if value := queryParams.Filters["start_date"]; value != "" {
+		query = query.Where("budget_plans.created_at >= ?", value)
+	}
+	if value := queryParams.Filters["end_date"]; value != "" {
+		query = query.Where("budget_plans.created_at <= ?", value)
+	}
+	for column, value := range utils.SafeFilters(queryParams.Filters, budgetPlanFilterColumns) {
 		if value != "" {
-			query = query.Where(key+" ILIKE ?", "%"+value+"%")
+			query = query.Where(column+" ILIKE ?", "%"+value+"%")
 		}
 	}
 
@@ -56,14 +81,12 @@ func (r *BudgetPlanRepository) GetBudgetPlansByUserID(userID uint, queryParams u
 	}
 
 	// APPLY SORTING
-	if queryParams.SortBy != "" {
-		order := "asc"
-		if strings.ToLower(queryParams.Order) == "desc" {
-			order = "desc"
-		}
-		orderBy := queryParams.SortBy + " " + order
-		query = query.Order(orderBy)
+	order := "desc"
+	if strings.ToLower(queryParams.Order) == "asc" {
+		order = "asc"
 	}
+	sortColumn := utils.SafeSort(queryParams.SortBy, budgetPlanSortColumns, "budget_plans.created_at")
+	query = query.Order(sortColumn + " " + order)
 
 	// APPLY PAGINATION
 	offset := (queryParams.Page - 1) * queryParams.Limit
@@ -109,7 +132,8 @@ func (r *BudgetPlanRepository) UpdateBudgetPlanAndSyncBuckets(budgetPlan *models
 		// UPDATE EXISTING BUDGET BUCKETS
 		if len(toUpdate) > 0 {
 			for _, bucket := range toUpdate {
-				if err := tx.Save(&bucket).Error; err != nil {
+				if err := tx.Model(&models.BudgetBucket{}).Where("id = ? AND budget_plan_id = ?", bucket.ID, bucket.BudgetPlanID).
+					Select("Name", "Percentage", "BucketTypeID").Updates(&bucket).Error; err != nil {
 					return err
 				}
 			}
@@ -157,9 +181,21 @@ func (r *BudgetPlanRepository) GetTotalSpendingByBucket(budgetPlanID uint, userI
 		expenseEndDate = lastDayOfMonth.Format("2006-01-02")
 	}
 
-	err := r.db.Table("budget_buckets bb").
+	// PARSE DATE RANGE
+	loc := time.Now().Location()
+	startDate, err := time.ParseInLocation("2006-01-02", expenseStartDate, loc)
+	if err != nil {
+		return nil, fmt.Errorf("invalid expense_start_date: %w", err)
+	}
+	endDate, err := time.ParseInLocation("2006-01-02", expenseEndDate, loc)
+	if err != nil {
+		return nil, fmt.Errorf("invalid expense_end_date: %w", err)
+	}
+
+	err = r.db.Table("budget_buckets bb").
 		Select("bb.name as bucket_name, COALESCE(SUM(e.amount), 0) as total_spending").
-		Joins("LEFT JOIN expenses e ON e.bucket_type_id = bb.bucket_type_id AND e.user_id = ? AND e.created_at BETWEEN ? AND ?", userID, expenseStartDate, expenseEndDate).
+		Joins("LEFT JOIN expenses e ON e.bucket_type_id = bb.bucket_type_id AND e.user_id = ? AND e.deleted_at IS NULL AND e.created_at >= ? AND e.created_at < ?",
+			userID, utils.StartOfDay(startDate), utils.EndOfDayExclusive(endDate)).
 		Where("bb.budget_plan_id = ?", budgetPlanID).
 		Group("bb.name").
 		Scan(&result).Error

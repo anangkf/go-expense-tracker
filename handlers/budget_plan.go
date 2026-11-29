@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
@@ -99,7 +100,7 @@ func (h *BudgetPlanHandler) GetBudgetPlans(c *gin.Context) {
 
 // CreateBudgetPlan godoc
 // @Summary Create a new budget plan
-// @Description Create a new budget plan for the authenticated user. Can be created from a template or from scratch.
+// @Description Create a new budget plan for the authenticated user. Can be created from a template or from scratch. Each bucket's bucket_type_id must be between 1 and 4 (1 Needs, 2 Wants, 3 Savings, 4 Investments) and total percentage must be 100, otherwise 400 is returned.
 // @Tags budget-plans
 // @Accept json
 // @Produce json
@@ -135,6 +136,14 @@ func (h *BudgetPlanHandler) CreateBudgetPlan(c *gin.Context) {
 	if err := h.validator.Struct(req); err != nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	// VALIDATE BUCKET TYPE IDS
+	for _, bucket := range req.Buckets {
+		if !models.IsValidBucketTypeID(bucket.BucketTypeID) {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Invalid bucket_type_id: "+strconv.Itoa(int(bucket.BucketTypeID))+". Must be between 1 and 4")
+			return
+		}
 	}
 
 	var totalPercentage float64
@@ -230,7 +239,7 @@ func (h *BudgetPlanHandler) GetBudgetPlan(c *gin.Context) {
 
 // UpdateBudgetPlan godoc
 // @Summary Update a budget plan
-// @Description Update an existing budget plan for the authenticated user
+// @Description Update an existing budget plan for the authenticated user. Each bucket's bucket_type_id must be between 1 and 4 (1 Needs, 2 Wants, 3 Savings, 4 Investments) and is persisted for created and updated buckets. Total percentage must be 100, otherwise 400 is returned.
 // @Tags budget-plans
 // @Accept json
 // @Produce json
@@ -297,6 +306,12 @@ func (h *BudgetPlanHandler) UpdateBudgetPlan(c *gin.Context) {
 		processedBucketIDs := make(map[uint]struct{})
 
 		for _, bucketReq := range req.Buckets {
+			// VALIDATE BUCKET TYPE ID
+			if !models.IsValidBucketTypeID(bucketReq.BucketTypeID) {
+				utils.ErrorResponse(c, http.StatusBadRequest, "Invalid bucket_type_id: "+strconv.Itoa(int(bucketReq.BucketTypeID))+". Must be between 1 and 4")
+				return
+			}
+
 			totalPercentage += bucketReq.Percentage
 
 			// Process update bucket
@@ -308,6 +323,7 @@ func (h *BudgetPlanHandler) UpdateBudgetPlan(c *gin.Context) {
 				bucketsToUpdate = append(bucketsToUpdate, models.BudgetBucket{
 					ID:           *bucketReq.ID,
 					BudgetPlanID: budgetPlan.ID,
+					BucketTypeID: bucketReq.BucketTypeID,
 					Name:         bucketReq.Name,
 					Percentage:   bucketReq.Percentage,
 				})
@@ -316,6 +332,7 @@ func (h *BudgetPlanHandler) UpdateBudgetPlan(c *gin.Context) {
 			} else {
 				bucketsToCreate = append(bucketsToCreate, models.BudgetBucket{
 					BudgetPlanID: budgetPlan.ID,
+					BucketTypeID: bucketReq.BucketTypeID,
 					Name:         bucketReq.Name,
 					Percentage:   bucketReq.Percentage,
 				})
@@ -472,7 +489,10 @@ func (h *BudgetPlanHandler) SetActiveBudgetPlan(c *gin.Context) {
 // @Tags budget-plans
 // @Accept  json
 // @Produce  json
+// @Param expense_start_date query string false "Start date for spending calculation (YYYY-MM-DD), defaults to first day of current month"
+// @Param expense_end_date query string false "End date for spending calculation (YYYY-MM-DD, inclusive), defaults to last day of current month"
 // @Success 200 {object} utils.Response[models.ActiveBudgetPlanResponse]
+// @Failure 400 {object} utils.Response[any]
 // @Failure 401 {object} utils.Response[any]
 // @Failure 404 {object} utils.Response[any]
 // @Failure 500 {object} utils.Response[any]
@@ -487,6 +507,22 @@ func (h *BudgetPlanHandler) GetActiveBudgetPlan(c *gin.Context) {
 	}
 	// GET QUERY PARAMS
 	queryParams, _ := c.Get("queryParams")
+
+	// VALIDATE EXPENSE DATE RANGE (YYYY-MM-DD), EMPTY MEANS DEFAULT (CURRENT MONTH)
+	if qp, ok := queryParams.(utils.QueryParams); ok {
+		if qp.ExpenseStartDate != "" {
+			if _, err := time.Parse("2006-01-02", qp.ExpenseStartDate); err != nil {
+				utils.ErrorResponse(c, http.StatusBadRequest, "Invalid expense_start_date format. Please use YYYY-MM-DD.")
+				return
+			}
+		}
+		if qp.ExpenseEndDate != "" {
+			if _, err := time.Parse("2006-01-02", qp.ExpenseEndDate); err != nil {
+				utils.ErrorResponse(c, http.StatusBadRequest, "Invalid expense_end_date format. Please use YYYY-MM-DD.")
+				return
+			}
+		}
+	}
 
 	// GET USER
 	user, err := h.userRepo.GetByID(userID.(uint))
